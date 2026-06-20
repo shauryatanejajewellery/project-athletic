@@ -1,0 +1,15 @@
+export const EXERCISES = [
+  { id: 1, name: 'Hip Flexion Alphabet', cue: 'Sit with legs straight, lift one leg, trace alphabet with toes.', sets: '1×15', note: 'Extra set right side' },
+  { id: 2, name: 'Brettzel Stretch', cue: 'Lie on side, bottom leg straight, top leg 90°, rotate chest open.', sets: '1×3×30s', note: '' },
+  { id: 3, name: 'Figure 4 Piriformis Stretch', cue: 'On back, cross ankle over knee, pull thigh in.', sets: '1×3×30s', note: '' },
+  { id: 4, name: 'Bridge Walkout', cue: 'Bridge position, walk feet out until legs nearly straight, walk back.', sets: '1×15', note: '' },
+  { id: 5, name: 'Open Book', cue: 'Lie on side, arms forward, rotate top arm open following with head.', sets: '1×15', note: '' },
+  { id: 6, name: 'Single Leg Bridge Elevated', cue: 'Heels on step, lift one leg, press into bridge.', sets: '1×15', note: '' },
+  { id: 7, name: 'Clamshell with Band', cue: 'Band above knees, lie on side, lift top knee keeping feet together.', sets: '1×15', note: '' },
+  { id: 8, name: 'Copenhagen Hip Adduction', cue: 'Side plank with top foot on chair, lift lower leg.', sets: '1×15', note: 'Extra set right side' },
+  { id: 9, name: 'Side Alphabets', cue: 'All fours, one leg out to side, trace alphabet.', sets: '1×15', note: '' },
+  { id: 10, name: 'Resisted Hip Medial Rotation', cue: 'Sitting, band at ankles, ball between knees, rotate feet out.', sets: '1×15', note: '' },
+  { id: 11, name: 'Hip Hinge Split Stance', cue: 'Split stance, hinge forward with 5kg dumbbell in opposite hand.', sets: '1×15', note: 'Extra set right side' },
+  { id: 12, name: 'Fire Hydrants Standing', cue: 'Band at knees, back to wall, one foot on wall behind, bring bent knee out.', sets: '1×15', note: 'Extra set left side' },
+  { id: 13, name: 'Side Bend Wall Stretch', cue: 'Sideways to wall, inner leg crossed over outer, hands on wall, push hips out.', sets: '1×3×30s', note: '' },
+]
