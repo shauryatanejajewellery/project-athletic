@@ -1,9 +1,9 @@
-import { useState, useEffect, useCallback } from 'react'
+import { useState, useEffect, useCallback, useRef } from 'react'
 import { supabase } from '../supabase.js'
 import { generateSession } from '../data/recoveryEngine.js'
 import { ExerciseSvgs } from '../data/exerciseSvgs.jsx'
 
-// ── Helpers ───────────────────────────────────────────────────
+// ── Date helpers ──────────────────────────────────────────────
 
 function getToday() {
   const d = new Date()
@@ -16,9 +16,7 @@ function getToday() {
 
 function formatDate() {
   return new Date().toLocaleDateString('en-US', {
-    weekday: 'long',
-    month: 'long',
-    day: 'numeric',
+    weekday: 'long', month: 'long', day: 'numeric',
   })
 }
 
@@ -26,9 +24,7 @@ function buildCheckableIds(blocks) {
   const ids = []
   for (const block of blocks) {
     if (block.exercises?.length) {
-      block.exercises.forEach((ex) => {
-        if (ex) ids.push(`${block.id}_ex_${ex.id}`)
-      })
+      block.exercises.forEach((ex) => { if (ex) ids.push(`${block.id}_ex_${ex.id}`) })
     } else {
       ids.push(block.id)
     }
@@ -36,18 +32,127 @@ function buildCheckableIds(blocks) {
   return ids
 }
 
-// Check-in answers are encoded as special rows in daily_logs (no schema changes needed).
-// For each multi-option question we set the selected key completed=true, others false.
-const META_BACK_KEYS = { good: 'meta_back_good', stiff: 'meta_back_stiff', flared: 'meta_back_flared' }
-const META_TENNIS_KEYS = { yes: 'meta_tennis_yes', no: 'meta_tennis_no' }
-const META_DAY_COMPLETE = 'meta_day_complete'
-const ALL_META = new Set([
-  ...Object.values(META_BACK_KEYS),
-  ...Object.values(META_TENNIS_KEYS),
-  META_DAY_COMPLETE,
-])
+// ── localStorage — primary persistence ────────────────────────
+// Keys are scoped to today's date so yesterday's data is automatically ignored.
 
-// ── Shared UI atoms ───────────────────────────────────────────
+const LS_CHECKIN   = (d) => `athletic_checkin_${d}`
+const LS_COMPLETED = (d) => `athletic_completed_${d}`
+const LS_DAYDONE   = (d) => `athletic_daydone_${d}`
+
+function lsReadCheckIn(today) {
+  try { return JSON.parse(localStorage.getItem(LS_CHECKIN(today))) } catch { return null }
+}
+function lsWriteCheckIn(today, val) {
+  try { localStorage.setItem(LS_CHECKIN(today), JSON.stringify(val)) } catch {}
+}
+function lsReadCompleted(today) {
+  try { return JSON.parse(localStorage.getItem(LS_COMPLETED(today))) || {} } catch { return {} }
+}
+function lsWriteCompleted(today, map) {
+  try { localStorage.setItem(LS_COMPLETED(today), JSON.stringify(map)) } catch {}
+}
+function lsReadDayDone(today) {
+  return localStorage.getItem(LS_DAYDONE(today)) === 'true'
+}
+function lsWriteDayDone(today) {
+  try { localStorage.setItem(LS_DAYDONE(today), 'true') } catch {}
+}
+
+// ── Supabase — background sync only ──────────────────────────
+// Uses SELECT → conditional INSERT/UPDATE to avoid needing a unique constraint
+// (the previous onConflict: 'date,exercise_id' upsert required a UNIQUE constraint
+// that almost certainly doesn't exist on the table, causing 42P10 errors).
+// Errors here are non-fatal: localStorage already holds the data.
+
+async function sbRowExists(today, id) {
+  const { data } = await supabase
+    .from('daily_logs')
+    .select('exercise_id')
+    .eq('date', today)
+    .eq('exercise_id', id)
+    .maybeSingle()
+  return !!data
+}
+
+async function sbSaveRow(today, id, completed) {
+  try {
+    const exists = await sbRowExists(today, id)
+    if (exists) {
+      const { error } = await supabase.from('daily_logs')
+        .update({ completed })
+        .eq('date', today)
+        .eq('exercise_id', id)
+      return error
+    } else {
+      const { error } = await supabase.from('daily_logs')
+        .insert({ date: today, exercise_id: id, completed })
+      return error
+    }
+  } catch (err) {
+    return { code: 'EXCEPTION', message: err.message }
+  }
+}
+
+// Encode check-in answer as rows: meta_back_good / meta_back_stiff / meta_back_flared
+// and meta_tennis_yes / meta_tennis_no. Selected key = true, others = false.
+const META_BACK   = { good: 'meta_back_good', stiff: 'meta_back_stiff', flared: 'meta_back_flared' }
+const META_TENNIS = { yes: 'meta_tennis_yes', no: 'meta_tennis_no' }
+const META_DAY_COMPLETE = 'meta_day_complete'
+
+async function sbSaveCheckIn(today, backStatus, tennisYesterday) {
+  const tennisKey = tennisYesterday ? 'yes' : 'no'
+  const rows = [
+    ...Object.entries(META_BACK).map(([val, id]) => ({ id, completed: val === backStatus })),
+    ...Object.entries(META_TENNIS).map(([val, id]) => ({ id, completed: val === tennisKey })),
+  ]
+  // Fire and forget — errors logged but don't block UI
+  for (const row of rows) {
+    sbSaveRow(today, row.id, row.completed).then((err) => {
+      if (err) console.warn('[Athletic] Supabase sync error for', row.id, err.code, err.message)
+    })
+  }
+}
+
+async function sbLoad(today) {
+  try {
+    const { data, error } = await supabase
+      .from('daily_logs')
+      .select('exercise_id, completed')
+      .eq('date', today)
+    if (error || !data?.length) return null
+
+    const ALL_META = new Set([
+      ...Object.values(META_BACK),
+      ...Object.values(META_TENNIS),
+      META_DAY_COMPLETE,
+    ])
+
+    const backStatus =
+      data.find((r) => r.exercise_id === META_BACK.good   && r.completed) ? 'good'  :
+      data.find((r) => r.exercise_id === META_BACK.stiff  && r.completed) ? 'stiff' :
+      data.find((r) => r.exercise_id === META_BACK.flared && r.completed) ? 'flared': null
+
+    const hasYes = data.find((r) => r.exercise_id === META_TENNIS.yes)
+    const hasNo  = data.find((r) => r.exercise_id === META_TENNIS.no)
+    const tennisAnswered = hasYes !== undefined || hasNo !== undefined
+    const tennisYesterday = hasYes?.completed === true ? true : hasNo?.completed === true ? false : null
+
+    const checkIn = (backStatus && tennisAnswered)
+      ? { back_status: backStatus, tennis_yesterday: tennisYesterday }
+      : null
+
+    const completed = {}
+    data.forEach((r) => { if (!ALL_META.has(r.exercise_id) && r.completed) completed[r.exercise_id] = true })
+
+    const dayComplete = !!data.find((r) => r.exercise_id === META_DAY_COMPLETE && r.completed)
+
+    return { checkIn, completed, dayComplete }
+  } catch {
+    return null
+  }
+}
+
+// ── UI atoms ──────────────────────────────────────────────────
 
 const TYPE_LABELS = { physio: 'Physio', pool: 'Pool', foam: 'Foam Roll', tennis: 'Tennis', yoga: 'Yoga', rest: 'Rest' }
 const TYPE_COLORS = { physio: '#B8893A', pool: '#5A7A8A', foam: '#8A7A5A', tennis: '#6A8A5A', yoga: '#5A6A8A', rest: '#4A4540' }
@@ -170,8 +275,7 @@ function BlockCard({ block, completed, onToggle, exerciseChecked, onToggleExerci
             <div style={{ fontSize: '11px', color: 'var(--text-muted)', marginTop: '4px' }}>
               <span style={{ color: doneCount === validExercises.length ? 'var(--accent)' : 'var(--text-muted)' }}>
                 {doneCount}/{validExercises.length}
-              </span>
-              {' '}exercises ·{' '}
+              </span>{' '}exercises ·{' '}
               <span style={{ color: 'var(--accent)' }}>{expanded ? 'collapse' : 'expand'}</span>
             </div>
           )}
@@ -207,37 +311,22 @@ function BlockCard({ block, completed, onToggle, exerciseChecked, onToggleExerci
 
 // ── Check-in screen ───────────────────────────────────────────
 
-async function saveCheckIn(today, backStatus, tennisYesterday) {
-  const backUpserts = Object.entries(META_BACK_KEYS).map(([val, key]) =>
-    supabase.from('daily_logs').upsert(
-      { date: today, exercise_id: key, completed: val === backStatus },
-      { onConflict: 'date,exercise_id', returning: 'minimal' },
-    )
-  )
-  const tennisKey = tennisYesterday ? 'yes' : 'no'
-  const tennisUpserts = Object.entries(META_TENNIS_KEYS).map(([val, key]) =>
-    supabase.from('daily_logs').upsert(
-      { date: today, exercise_id: key, completed: val === tennisKey },
-      { onConflict: 'date,exercise_id', returning: 'minimal' },
-    )
-  )
-  await Promise.all([...backUpserts, ...tennisUpserts])
-}
-
 function CheckInScreen({ today, onComplete }) {
   const [pendingBack, setPendingBack] = useState(null)
   const [pendingTennis, setPendingTennis] = useState(null)
-  const [saving, setSaving] = useState(false)
+  const fired = useRef(false)
 
   useEffect(() => {
-    if (pendingBack !== null && pendingTennis !== null && !saving) {
-      setSaving(true)
-      saveCheckIn(today, pendingBack, pendingTennis).then(() => {
-        onComplete({ back_status: pendingBack, tennis_yesterday: pendingTennis })
-      })
+    if (pendingBack !== null && pendingTennis !== null && !fired.current) {
+      fired.current = true
+      const answers = { back_status: pendingBack, tennis_yesterday: pendingTennis }
+      // localStorage save is synchronous — call onComplete immediately, no spinner needed
+      lsWriteCheckIn(today, answers)
+      onComplete(answers)
+      // Background Supabase sync (non-blocking)
+      sbSaveCheckIn(today, pendingBack, pendingTennis)
     }
-  // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [pendingBack, pendingTennis])
+  }, [pendingBack, pendingTennis, today, onComplete])
 
   return (
     <div style={{ padding: '28px 18px 40px' }}>
@@ -258,8 +347,8 @@ function CheckInScreen({ today, onComplete }) {
         </div>
         <div style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}>
           {[
-            { value: 'good', label: 'Good', sub: 'Full range of motion, no restriction' },
-            { value: 'stiff', label: 'Stiff', sub: 'Some tightness, manageable' },
+            { value: 'good',   label: 'Good',   sub: 'Full range of motion, no restriction' },
+            { value: 'stiff',  label: 'Stiff',  sub: 'Some tightness, manageable' },
             { value: 'flared', label: 'Flared', sub: 'Painful or significantly restricted' },
           ].map(({ value, label, sub }) => {
             const sel = pendingBack === value
@@ -306,12 +395,6 @@ function CheckInScreen({ today, onComplete }) {
           })}
         </div>
       </div>
-
-      {saving && (
-        <div style={{ textAlign: 'center', fontSize: '12px', color: 'var(--text-dim)', letterSpacing: '0.06em', marginTop: '24px' }}>
-          Building your session…
-        </div>
-      )}
     </div>
   )
 }
@@ -319,121 +402,59 @@ function CheckInScreen({ today, onComplete }) {
 // ── Main component ────────────────────────────────────────────
 
 export default function TodayTab() {
-  const [checkIn, setCheckIn] = useState(null)      // { back_status, tennis_yesterday } or null
-  const [checkInLoading, setCheckInLoading] = useState(true)
-  const [completed, setCompleted] = useState({})
-  const [loading, setLoading] = useState(true)
-  const [saveError, setSaveError] = useState(false)
-  const [dayComplete, setDayComplete] = useState(false)
-  const [savingDayComplete, setSavingDayComplete] = useState(false)
-
   const today = getToday()
 
+  // Load from localStorage synchronously so there's no loading flicker
+  const [checkIn, setCheckIn]         = useState(() => lsReadCheckIn(today))
+  const [completed, setCompleted]     = useState(() => lsReadCompleted(today))
+  const [dayComplete, setDayComplete] = useState(() => lsReadDayDone(today))
+  const [sbSyncError, setSbSyncError] = useState(null) // surface actual Supabase error string
+
+  // Background: attempt to load from Supabase on mount.
+  // If it has data (e.g. from a previous device), merge it in and update localStorage.
   useEffect(() => {
-    async function load() {
-      try {
-        const { data, error } = await supabase
-          .from('daily_logs')
-          .select('exercise_id, completed')
-          .eq('date', today)
-
-        if (error) {
-          console.error('[Athletic] SELECT error:', error.code, error.message)
-          setCheckInLoading(false)
-          setLoading(false)
-          return
-        }
-
-        const rows = data ?? []
-
-        // Decode check-in answers from meta rows
-        const backStatus =
-          rows.find((r) => r.exercise_id === META_BACK_KEYS.good && r.completed) ? 'good'
-          : rows.find((r) => r.exercise_id === META_BACK_KEYS.stiff && r.completed) ? 'stiff'
-          : rows.find((r) => r.exercise_id === META_BACK_KEYS.flared && r.completed) ? 'flared'
-          : null
-
-        const hasYes = rows.find((r) => r.exercise_id === META_TENNIS_KEYS.yes)
-        const hasNo = rows.find((r) => r.exercise_id === META_TENNIS_KEYS.no)
-        const tennisAnswered = hasYes !== undefined || hasNo !== undefined
-        const tennisYesterday = hasYes?.completed === true ? true : hasNo?.completed === true ? false : null
-
-        if (backStatus !== null && tennisAnswered) {
-          setCheckIn({ back_status: backStatus, tennis_yesterday: tennisYesterday })
-        }
-        setCheckInLoading(false)
-
-        // Exercise completion (exclude meta rows)
-        const map = {}
-        rows.forEach((row) => {
-          if (!ALL_META.has(row.exercise_id) && row.completed) map[row.exercise_id] = true
+    sbLoad(today).then((sbState) => {
+      if (!sbState) return
+      if (sbState.checkIn && !lsReadCheckIn(today)) {
+        setCheckIn(sbState.checkIn)
+        lsWriteCheckIn(today, sbState.checkIn)
+      }
+      if (Object.keys(sbState.completed).length > 0) {
+        setCompleted((prev) => {
+          const merged = { ...sbState.completed, ...prev } // local takes precedence
+          lsWriteCompleted(today, merged)
+          return merged
         })
-        setCompleted(map)
-
-        if (rows.find((r) => r.exercise_id === META_DAY_COMPLETE && r.completed)) {
-          setDayComplete(true)
-        }
-      } catch (err) {
-        console.error('[Athletic] Load exception:', err)
-        setCheckInLoading(false)
       }
-      setLoading(false)
-    }
-    load()
+      if (sbState.dayComplete && !lsReadDayDone(today)) {
+        setDayComplete(true)
+        lsWriteDayDone(today)
+      }
+    })
   }, [today])
 
-  const toggleItem = useCallback(async (id, newVal) => {
-    setCompleted((prev) => ({ ...prev, [id]: newVal }))
-    setSaveError(false)
-    try {
-      const { error } = await supabase
-        .from('daily_logs')
-        .upsert(
-          { date: today, exercise_id: id, completed: newVal },
-          { onConflict: 'date,exercise_id', returning: 'minimal' },
-        )
-      if (error) {
-        console.error('[Athletic] UPSERT error:', error.code, error.message)
-        setSaveError(true)
-        setCompleted((prev) => ({ ...prev, [id]: !newVal }))
-      }
-    } catch (err) {
-      console.error('[Athletic] Upsert exception:', err)
-      setSaveError(true)
-      setCompleted((prev) => ({ ...prev, [id]: !newVal }))
-    }
+  const toggleItem = useCallback((id, newVal) => {
+    setCompleted((prev) => {
+      const next = { ...prev, [id]: newVal }
+      lsWriteCompleted(today, next) // synchronous localStorage save
+      return next
+    })
+    // Background Supabase sync — surface error but don't block
+    sbSaveRow(today, id, newVal).then((err) => {
+      if (err) setSbSyncError(`${err.code}: ${err.message}`)
+    })
   }, [today])
 
-  const markDayComplete = useCallback(async () => {
-    setSavingDayComplete(true)
-    try {
-      const { error } = await supabase
-        .from('daily_logs')
-        .upsert(
-          { date: today, exercise_id: META_DAY_COMPLETE, completed: true },
-          { onConflict: 'date,exercise_id', returning: 'minimal' },
-        )
-      if (!error) setDayComplete(true)
-    } catch (err) {
-      console.error('[Athletic] Day complete error:', err)
-    }
-    setSavingDayComplete(false)
+  const markDayComplete = useCallback(() => {
+    lsWriteDayDone(today)
+    setDayComplete(true)
+    // Background Supabase sync
+    sbSaveRow(today, META_DAY_COMPLETE, true).then((err) => {
+      if (err) setSbSyncError(`${err.code}: ${err.message}`)
+    })
   }, [today])
 
   const exerciseChecked = (id) => !!completed[id]
-
-  // ── Loading ─────────────────────────────────────────────────
-
-  if (checkInLoading) {
-    return (
-      <div style={{ padding: '28px 18px' }}>
-        <div style={{ fontSize: '10px', letterSpacing: '0.22em', color: 'var(--text-dim)', fontWeight: '500', textTransform: 'uppercase', marginBottom: '8px' }}>
-          Project Athletic
-        </div>
-        <div style={{ fontSize: '13px', color: 'var(--text-muted)' }}>Loading…</div>
-      </div>
-    )
-  }
 
   // ── Check-in ────────────────────────────────────────────────
 
@@ -441,10 +462,7 @@ export default function TodayTab() {
     return (
       <CheckInScreen
         today={today}
-        onComplete={(answers) => {
-          setCheckIn(answers)
-          setLoading(false)
-        }}
+        onComplete={(answers) => setCheckIn(answers)}
       />
     )
   }
@@ -499,7 +517,7 @@ export default function TodayTab() {
       <div style={{ background: 'var(--surface)', borderRadius: '10px', padding: '16px', marginBottom: '24px', border: '0.5px solid var(--border)' }}>
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'baseline', marginBottom: '12px' }}>
           <span style={{ fontSize: '12px', color: 'var(--text-muted)', letterSpacing: '0.04em' }}>
-            {loading ? 'Loading…' : `${completedCount} of ${totalCount} complete`}
+            {completedCount} of {totalCount} complete
           </span>
           <span style={{ fontFamily: 'var(--serif)', fontSize: '22px', fontWeight: '500', color: progress === 1 ? 'var(--accent)' : 'var(--text)' }}>
             {Math.round(progress * 100)}%
@@ -508,9 +526,9 @@ export default function TodayTab() {
         <div style={{ height: '1.5px', background: 'var(--border)', borderRadius: '1px', overflow: 'hidden' }}>
           <div style={{ height: '100%', width: `${progress * 100}%`, background: 'var(--accent)', transition: 'width 0.4s ease' }} />
         </div>
-        {saveError && (
-          <div style={{ fontSize: '11px', color: '#9E5050', marginTop: '8px', letterSpacing: '0.03em' }}>
-            Save failed — check console (F12) for details
+        {sbSyncError && (
+          <div style={{ fontSize: '10px', color: '#9E5050', marginTop: '8px', letterSpacing: '0.02em', wordBreak: 'break-all' }}>
+            Supabase sync: {sbSyncError}
           </div>
         )}
       </div>
@@ -538,17 +556,15 @@ export default function TodayTab() {
         ) : (
           <button
             onClick={markDayComplete}
-            disabled={savingDayComplete}
             style={{
               width: '100%', padding: '18px', borderRadius: '12px',
               background: 'var(--surface)', border: '0.5px solid var(--accent)',
               color: 'var(--accent)', fontFamily: 'var(--serif)', fontSize: '16px',
-              fontWeight: '500', letterSpacing: '0.04em',
-              cursor: savingDayComplete ? 'default' : 'pointer',
-              transition: 'all 0.2s ease', opacity: savingDayComplete ? 0.6 : 1,
+              fontWeight: '500', letterSpacing: '0.04em', cursor: 'pointer',
+              transition: 'all 0.2s ease',
             }}
           >
-            {savingDayComplete ? 'Saving…' : "Mark today's session complete"}
+            Mark today's session complete
           </button>
         )}
       </div>
